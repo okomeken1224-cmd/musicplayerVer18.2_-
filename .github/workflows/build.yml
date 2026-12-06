@@ -20,7 +20,18 @@ jobs:
         run: |
           npm install
           npx cap add android
-      - name: Configure Portrait, Background Audio & Bluetooth Media Keys
+      - name: Set Custom App Icon
+        run: |
+          if [ -f "icon.png" ]; then
+            sudo apt-get update && sudo apt-get install -y imagemagick
+            for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
+              mkdir -p "android/app/src/main/res/$dir"
+              convert icon.png -resize 192x192 "android/app/src/main/res/$dir/ic_launcher.png"
+              convert icon.png -resize 192x192 "android/app/src/main/res/$dir/ic_launcher_round.png"
+              convert icon.png -resize 192x192 "android/app/src/main/res/$dir/ic_launcher_foreground.png"
+            done
+          fi
+      - name: Configure Portrait, Background Audio & High-Priority Bluetooth Media
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           sed -i 's/<activity/<activity android:screenOrientation="portrait"/g' $MANIFEST
@@ -31,43 +42,107 @@ jobs:
           package com.my.musicplayer;
 
           import android.os.Bundle;
+          import android.os.PowerManager;
           import android.view.KeyEvent;
           import android.webkit.WebView;
+          import android.media.AudioManager;
+          import android.media.AudioAttributes;
+          import android.media.AudioFocusRequest;
           import android.media.session.MediaSession;
           import android.media.session.PlaybackState;
+          import android.content.Context;
           import android.content.Intent;
+          import android.os.Build;
           import com.getcapacitor.BridgeActivity;
 
           public class MainActivity extends BridgeActivity {
               private MediaSession mediaSession;
+              private AudioManager audioManager;
+              private PowerManager.WakeLock wakeLock;
+              private long lastMediaKeyTime = 0;
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
+                  audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                  PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                  if (pm != null) {
+                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MusicPlayer::AudioWakeLock");
+                      wakeLock.acquire();
+                  }
+                  requestAudioFocus();
                   setupMediaSession();
+              }
+
+              private void requestAudioFocus() {
+                  if (audioManager == null) return;
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      AudioAttributes attrs = new AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_MEDIA)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                          .build();
+                      AudioFocusRequest req = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                          .setAudioAttributes(attrs)
+                          .setOnAudioFocusChangeListener(focusChange -> {})
+                          .build();
+                      audioManager.requestAudioFocus(req);
+                  } else {
+                      audioManager.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+                  }
+              }
+
+              private void updatePlaybackState(int stateCode) {
+                  if (mediaSession == null) return;
+                  PlaybackState state = new PlaybackState.Builder()
+                      .setActions(
+                          PlaybackState.ACTION_PLAY |
+                          PlaybackState.ACTION_PAUSE |
+                          PlaybackState.ACTION_PLAY_PAUSE |
+                          PlaybackState.ACTION_SKIP_TO_NEXT |
+                          PlaybackState.ACTION_SKIP_TO_PREVIOUS |
+                          PlaybackState.ACTION_STOP
+                      )
+                      .setState(stateCode, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1.0f)
+                      .build();
+                  mediaSession.setPlaybackState(state);
+                  mediaSession.setActive(true);
               }
 
               private void setupMediaSession() {
                   mediaSession = new MediaSession(this, "MusicPlayerSession");
                   mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
-                  PlaybackState state = new PlaybackState.Builder()
-                      .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
-                      .setState(PlaybackState.STATE_PLAYING, 0, 1.0f)
-                      .build();
-                  mediaSession.setPlaybackState(state);
+                  updatePlaybackState(PlaybackState.STATE_PLAYING);
                   mediaSession.setCallback(new MediaSession.Callback() {
                       @Override
-                      public void onPlay() { evalJs("if(typeof startPlayback==='function')startPlayback();else if(typeof togglePlay==='function')togglePlay();"); }
+                      public void onPlay() {
+                          requestAudioFocus();
+                          updatePlaybackState(PlaybackState.STATE_PLAYING);
+                          evalJs("if(typeof startPlayback==='function')startPlayback();else if(typeof togglePlay==='function')togglePlay();");
+                      }
                       @Override
-                      public void onPause() { evalJs("if(typeof pausePlayback==='function')pausePlayback();else if(typeof togglePlay==='function')togglePlay();"); }
+                      public void onPause() {
+                          updatePlaybackState(PlaybackState.STATE_PAUSED);
+                          evalJs("if(typeof pausePlayback==='function')pausePlayback();else if(typeof togglePlay==='function')togglePlay();");
+                      }
                       @Override
-                      public void onSkipToNext() { evalJs("if(typeof nextTrack==='function')nextTrack();"); }
+                      public void onSkipToNext() {
+                          requestAudioFocus();
+                          updatePlaybackState(PlaybackState.STATE_PLAYING);
+                          evalJs("if(typeof nextTrack==='function')nextTrack();");
+                      }
                       @Override
-                      public void onSkipToPrevious() { evalJs("if(typeof prevTrack==='function')prevTrack();"); }
+                      public void onSkipToPrevious() {
+                          requestAudioFocus();
+                          updatePlaybackState(PlaybackState.STATE_PLAYING);
+                          evalJs("if(typeof prevTrack==='function')prevTrack();");
+                      }
                       @Override
                       public boolean onMediaButtonEvent(Intent mediaButtonIntent) {
                           KeyEvent ke = mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
                           if (ke != null && ke.getAction() == KeyEvent.ACTION_DOWN) {
+                              long now = System.currentTimeMillis();
+                              if (now - lastMediaKeyTime < 220) return true;
+                              lastMediaKeyTime = now;
                               int code = ke.getKeyCode();
                               if (code == KeyEvent.KEYCODE_MEDIA_NEXT) { onSkipToNext(); return true; }
                               if (code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) { onSkipToPrevious(); return true; }
@@ -87,32 +162,57 @@ jobs:
               private void evalJs(final String js) {
                   runOnUiThread(() -> {
                       if (getBridge() != null && getBridge().getWebView() != null) {
-                          getBridge().getWebView().evaluateJavascript(js, null);
+                          WebView wv = getBridge().getWebView();
+                          wv.onResume();
+                          wv.resumeTimers();
+                          wv.evaluateJavascript(js, null);
                       }
                   });
+              }
+
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  requestAudioFocus();
+                  if (mediaSession != null) mediaSession.setActive(true);
+              }
+
+              @Override
+              public void onPause() {
+                  super.onPause();
+                  if (getBridge() != null && getBridge().getWebView() != null) {
+                      getBridge().getWebView().onResume();
+                      getBridge().getWebView().resumeTimers();
+                  }
               }
 
               @Override
               public boolean dispatchKeyEvent(KeyEvent event) {
                   if (event.getAction() == KeyEvent.ACTION_DOWN) {
                       int code = event.getKeyCode();
-                      if (code == KeyEvent.KEYCODE_MEDIA_NEXT) { evalJs("if(typeof nextTrack==='function')nextTrack();"); return true; }
-                      if (code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) { evalJs("if(typeof prevTrack==='function')prevTrack();"); return true; }
-                      if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || code == KeyEvent.KEYCODE_HEADSETHOOK) {
-                          evalJs("if(typeof togglePlay==='function')togglePlay();else if(typeof toggle!=='undefined')toggle.click();");
-                          return true;
+                      if (code == KeyEvent.KEYCODE_MEDIA_NEXT || code == KeyEvent.KEYCODE_MEDIA_PREVIOUS ||
+                          code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || code == KeyEvent.KEYCODE_HEADSETHOOK ||
+                          code == KeyEvent.KEYCODE_MEDIA_PLAY || code == KeyEvent.KEYCODE_MEDIA_PAUSE) {
+                          long now = System.currentTimeMillis();
+                          if (now - lastMediaKeyTime < 220) return true;
+                          lastMediaKeyTime = now;
+                          if (code == KeyEvent.KEYCODE_MEDIA_NEXT) { evalJs("if(typeof nextTrack==='function')nextTrack();"); return true; }
+                          if (code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) { evalJs("if(typeof prevTrack==='function')prevTrack();"); return true; }
+                          if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || code == KeyEvent.KEYCODE_HEADSETHOOK) {
+                              evalJs("if(typeof togglePlay==='function')togglePlay();else if(typeof toggle!=='undefined')toggle.click();");
+                              return true;
+                          }
+                          if (code == KeyEvent.KEYCODE_MEDIA_PLAY) { evalJs("if(typeof startPlayback==='function')startPlayback();else if(typeof togglePlay==='function')togglePlay();"); return true; }
+                          if (code == KeyEvent.KEYCODE_MEDIA_PAUSE) { evalJs("if(typeof pausePlayback==='function')pausePlayback();else if(typeof togglePlay==='function')togglePlay();"); return true; }
                       }
-                      if (code == KeyEvent.KEYCODE_MEDIA_PLAY) { evalJs("if(typeof startPlayback==='function')startPlayback();else if(typeof togglePlay==='function')togglePlay();"); return true; }
-                      if (code == KeyEvent.KEYCODE_MEDIA_PAUSE) { evalJs("if(typeof pausePlayback==='function')pausePlayback();else if(typeof togglePlay==='function')togglePlay();"); return true; }
                   }
                   return super.dispatchKeyEvent(event);
               }
 
               @Override
               public void onDestroy() {
-                  if (mediaSession != null) {
-                      mediaSession.release();
-                  }
+                  if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                  if (mediaSession != null) mediaSession.release();
                   super.onDestroy();
               }
           }
