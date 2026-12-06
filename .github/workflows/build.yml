@@ -20,11 +20,103 @@ jobs:
         run: |
           npm install
           npx cap add android
-      - name: Configure Portrait & Background Audio
+      - name: Configure Portrait, Background Audio & Bluetooth Media Keys
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           sed -i 's/<activity/<activity android:screenOrientation="portrait"/g' $MANIFEST
-          sed -i 's/<uses-permission android:name="android.permission.INTERNET" \/>/<uses-permission android:name="android.permission.INTERNET" \/>\n    <uses-permission android:name="android.permission.WAKE_LOCK" \/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" \/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" \/>/g' $MANIFEST
+          sed -i 's/<uses-permission android:name="android.permission.INTERNET" \/>/<uses-permission android:name="android.permission.INTERNET" \/>\n    <uses-permission android:name="android.permission.WAKE_LOCK" \/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" \/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" \/>\n    <uses-permission android:name="android.permission.BLUETOOTH" \/>\n    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" \/>/g' $MANIFEST
+
+          MAIN_ACT=$(find android/app/src/main/java -name "MainActivity.java")
+          cat << 'EOF' > "$MAIN_ACT"
+          package com.my.musicplayer;
+
+          import android.os.Bundle;
+          import android.view.KeyEvent;
+          import android.webkit.WebView;
+          import android.media.session.MediaSession;
+          import android.media.session.PlaybackState;
+          import android.content.Intent;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              private MediaSession mediaSession;
+
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  setupMediaSession();
+              }
+
+              private void setupMediaSession() {
+                  mediaSession = new MediaSession(this, "MusicPlayerSession");
+                  mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+                  PlaybackState state = new PlaybackState.Builder()
+                      .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
+                      .setState(PlaybackState.STATE_PLAYING, 0, 1.0f)
+                      .build();
+                  mediaSession.setPlaybackState(state);
+                  mediaSession.setCallback(new MediaSession.Callback() {
+                      @Override
+                      public void onPlay() { evalJs("if(typeof startPlayback==='function')startPlayback();else if(typeof togglePlay==='function')togglePlay();"); }
+                      @Override
+                      public void onPause() { evalJs("if(typeof pausePlayback==='function')pausePlayback();else if(typeof togglePlay==='function')togglePlay();"); }
+                      @Override
+                      public void onSkipToNext() { evalJs("if(typeof nextTrack==='function')nextTrack();"); }
+                      @Override
+                      public void onSkipToPrevious() { evalJs("if(typeof prevTrack==='function')prevTrack();"); }
+                      @Override
+                      public boolean onMediaButtonEvent(Intent mediaButtonIntent) {
+                          KeyEvent ke = mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                          if (ke != null && ke.getAction() == KeyEvent.ACTION_DOWN) {
+                              int code = ke.getKeyCode();
+                              if (code == KeyEvent.KEYCODE_MEDIA_NEXT) { onSkipToNext(); return true; }
+                              if (code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) { onSkipToPrevious(); return true; }
+                              if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || code == KeyEvent.KEYCODE_HEADSETHOOK) {
+                                  evalJs("if(typeof togglePlay==='function')togglePlay();else if(typeof toggle!=='undefined')toggle.click();");
+                                  return true;
+                              }
+                              if (code == KeyEvent.KEYCODE_MEDIA_PLAY) { onPlay(); return true; }
+                              if (code == KeyEvent.KEYCODE_MEDIA_PAUSE) { onPause(); return true; }
+                          }
+                          return super.onMediaButtonEvent(mediaButtonIntent);
+                      }
+                  });
+                  mediaSession.setActive(true);
+              }
+
+              private void evalJs(final String js) {
+                  runOnUiThread(() -> {
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          getBridge().getWebView().evaluateJavascript(js, null);
+                      }
+                  });
+              }
+
+              @Override
+              public boolean dispatchKeyEvent(KeyEvent event) {
+                  if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                      int code = event.getKeyCode();
+                      if (code == KeyEvent.KEYCODE_MEDIA_NEXT) { evalJs("if(typeof nextTrack==='function')nextTrack();"); return true; }
+                      if (code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) { evalJs("if(typeof prevTrack==='function')prevTrack();"); return true; }
+                      if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || code == KeyEvent.KEYCODE_HEADSETHOOK) {
+                          evalJs("if(typeof togglePlay==='function')togglePlay();else if(typeof toggle!=='undefined')toggle.click();");
+                          return true;
+                      }
+                      if (code == KeyEvent.KEYCODE_MEDIA_PLAY) { evalJs("if(typeof startPlayback==='function')startPlayback();else if(typeof togglePlay==='function')togglePlay();"); return true; }
+                      if (code == KeyEvent.KEYCODE_MEDIA_PAUSE) { evalJs("if(typeof pausePlayback==='function')pausePlayback();else if(typeof togglePlay==='function')togglePlay();"); return true; }
+                  }
+                  return super.dispatchKeyEvent(event);
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (mediaSession != null) {
+                      mediaSession.release();
+                  }
+                  super.onDestroy();
+              }
+          }
+          EOF
           npx cap sync android
       - name: Build APK
         run: |
