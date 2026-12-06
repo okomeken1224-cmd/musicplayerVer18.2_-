@@ -1,0 +1,8 @@
+{
+  "appId": "com.my.musicplayer",
+  "appName": "musicplayer",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": true
+  }
+}
